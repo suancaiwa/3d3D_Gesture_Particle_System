@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D粒子手势交互系统</title>
+    <!-- Tailwind CSS for layout -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- lil-gui for UI -->
+    <script src="https://cdn.jsdelivr.net/npm/lil-gui@0.17.0/dist/lil-gui.umd.min.js"></script>
+
+    <!-- MediaPipe Hands & Camera Utils -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; color: white; font-family: 'Segoe UI', sans-serif; }
+        #canvas-container { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 1; }
+        /* Mirror the video input so movement feels natural */
+        #input-video { position: absolute; top: 10px; right: 10px; width: 160px; height: 120px; z-index: 10; transform: scaleX(-1); border-radius: 8px; opacity: 0.8; border: 2px solid #333; display: none; }
+        
+        #loading {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.95); z-index: 50;
+            display: flex; flex-direction: column; justify-content: center; align-items: center;
+            transition: opacity 0.5s;
+        }
+        .spinner {
+            width: 50px; height: 50px; border: 5px solid #333; border-top: 5px solid #00d2ff; border-radius: 50%;
+            animation: spin 1s linear infinite; margin-bottom: 20px;
+        }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        
+        #skip-btn {
+            margin-top: 20px;
+            padding: 8px 20px;
+            background: transparent;
+            border: 1px solid #555;
+            color: #888;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 14px;
+            display: none; /* Hidden by default */
+            transition: all 0.3s;
+        }
+        #skip-btn:hover { border-color: #fff; color: #fff; }
+
+        #status-pill {
+            position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%);
+            padding: 8px 16px; background: rgba(255, 255, 255, 0.1); backdrop-filter: blur(10px);
+            border-radius: 20px; font-size: 14px; pointer-events: none; z-index: 10;
+            display: flex; align-items: center; gap: 8px; transition: all 0.3s;
+        }
+        .dot { width: 8px; height: 8px; background: #ff4444; border-radius: 50%; }
+        .dot.active { background: #00ff88; box-shadow: 0 0 10px #00ff88; }
+
+        /* Error/Toast Message */
+        #toast {
+            position: absolute; top: 20px; left: 50%; transform: translateX(-50%);
+            background: rgba(255, 68, 68, 0.9); color: white; padding: 10px 20px;
+            border-radius: 8px; z-index: 100; display: none; pointer-events: none;
+            font-size: 14px; backdrop-filter: blur(4px); border: 1px solid rgba(255,255,255,0.2);
+            transition: opacity 0.3s;
+        }
+
+        /* Custom scrollbar for gui if needed */
+        .lil-gui { --background-color: rgba(20, 20, 20, 0.8); --text-color: #eee; --title-background-color: #2a2a2a; }
+    </style>
+</head>
+<body>
+
+    <!-- Video Input (Hidden but processed) -->
+    <video id="input-video"></video>
+
+    <!-- Main Canvas -->
+    <div id="canvas-container"></div>
+
+    <!-- Error Toast -->
+    <div id="toast"></div>
+
+    <!-- Loading Screen -->
+    <div id="loading">
+        <div class="spinner"></div>
+        <div id="loading-text" class="text-xl font-light">正在初始化环境...</div>
+        <div class="text-sm text-gray-500 mt-2">首次加载模型文件较大，请耐心等待</div>
+        <button id="skip-btn" onclick="skipLoading()">跳过 AI 加载 (仅浏览模式)</button>
+    </div>
+
+    <!-- Status Indicator -->
+    <div id="status-pill">
+        <div class="dot" id="hand-status-dot"></div>
+        <span id="hand-status-text">等待手势识别...</span>
+    </div>
+
+    <script>
+        // --- 1. CONFIGURATION & STATE ---
+        const config = {
+            particleCount: 20000,
+            particleSize: 0.12,
+            color: '#00d2ff',
+            model: '爱心', 
+            interactionStrength: 2.5,
+            rotationSpeed: 0.002
+        };
+
+        const state = {
+            handDetected: false,
+            // Interaction State
+            targetScale: 1.0,  // Controlled by open/close hand
+            currentScale: 1.0,
+            targetHandPos: new THREE.Vector3(0, 0, 0),
+            currentHandPos: new THREE.Vector3(0, 0, 0),
+            
+            // Particle Data
+            targetPositions: [], 
+            currentPositions: [], 
+            velocities: [] 
+        };
+
+        // --- GLOBAL ERROR HANDLING & SKIP LOGIC ---
+        function skipLoading() {
+            const loadScreen = document.getElementById('loading');
+            loadScreen.style.opacity = '0';
+            setTimeout(() => { loadScreen.style.display = 'none'; }, 500);
+            document.getElementById('hand-status-text').innerText = "浏览模式 (无手势)";
+            showToast("已跳过手势识别，进入浏览模式");
+        }
+
+        setTimeout(() => {
+            const loading = document.getElementById('loading');
+            if (loading.style.display !== 'none') {
+                document.getElementById('skip-btn').style.display = 'block';
+                document.getElementById('loading-text').innerText = "加载时间较长，可能是网络原因...";
+            }
+        }, 6000);
+
+        // --- 2. THREE.JS SETUP ---
+        const container = document.getElementById('canvas-container');
+        const scene = new THREE.Scene();
+        scene.fog = new THREE.FogExp2(0x050505, 0.02);
+
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.z = 12;
+        camera.position.y = 0;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        container.appendChild(renderer.domElement);
+
+        // --- 3. PARTICLE SYSTEM ---
+        function createParticleTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 32; canvas.height = 32;
+            const ctx = canvas.getContext('2d');
+            const grad = ctx.createRadialGradient(16, 16, 0, 16, 16, 16);
+            grad.addColorStop(0, 'rgba(255,255,255,1)');
+            grad.addColorStop(0.4, 'rgba(255,255,255,0.5)');
+            grad.addColorStop(1, 'rgba(255,255,255,0)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, 32, 32);
+            const texture = new THREE.Texture(canvas);
+            texture.needsUpdate = true;
+            return texture;
+        }
+
+        const geometry = new THREE.BufferGeometry();
+        const positions = new Float32Array(config.particleCount * 3);
+        
+        state.targetPositions = new Float32Array(config.particleCount * 3);
+        state.currentPositions = new Float32Array(config.particleCount * 3);
+        state.velocities = new Float32Array(config.particleCount * 3);
+
+        for (let i = 0; i < config.particleCount * 3; i++) {
+            positions[i] = (Math.random() - 0.5) * 20;
+            state.currentPositions[i] = positions[i];
+            state.targetPositions[i] = positions[i];
+        }
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+        const material = new THREE.PointsMaterial({
+            color: config.color,
+            size: config.particleSize,
+            map: createParticleTexture(),
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+            transparent: true,
+            opacity: 0.8
+        });
+
+        const particles = new THREE.Points(geometry, material);
+        scene.add(particles);
+
+        // --- 4. SHAPE GENERATION LOGIC ---
+
+        function getPointOnHeart(t, phi) {
+            const x = 16 * Math.pow(Math.sin(t), 3);
+            const y = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
+            const z = phi;
+            return new THREE.Vector3(x * 0.3, y * 0.3, z * 0.3);
+        }
+
+        function getPointOnSphere(u, v, radius) {
+            const theta = 2 * Math.PI * u;
+            const phi = Math.acos(2 * v - 1);
+            const x = radius * Math.sin(phi) * Math.cos(theta);
+            const y = radius * Math.sin(phi) * Math.sin(theta);
+            const z = radius * Math.cos(phi);
+            return new THREE.Vector3(x, y, z);
+        }
+
+        function generateTargetShape(type) {
+            const count = config.particleCount;
+            const target = state.targetPositions;
+
+            for (let i = 0; i < count; i++) {
+                const i3 = i * 3;
+                let p = new THREE.Vector3();
+
+                if (type === '爱心') {
+                    const t = Math.random() * Math.PI * 2;
+                    const phi = (Math.random() - 0.5) * 10; 
+                    p = getPointOnHeart(t, phi);
+                    p.add(new THREE.Vector3((Math.random()-0.5), (Math.random()-0.5), (Math.random()-0.5)).multiplyScalar(0.5));
+                } else if (type === '土星') {
+                    if (Math.random() > 0.4) {
+                        p = getPointOnSphere(Math.random(), Math.random(), 2.5);
+                    } else {
+                        const angle = Math.random() * Math.PI * 2;
+                        const dist = 3.5 + Math.random() * 2.5;
+                        p.set(Math.cos(angle) * dist, (Math.random()-0.5) * 0.2, Math.sin(angle) * dist);
+                        p.applyAxisAngle(new THREE.Vector3(1, 0, 1).normalize(), Math.PI / 6);
+                    }
+                } else if (type === '花朵') {
+                    const theta = Math.random() * Math.PI * 2;
+                    const k = 4;
+                    const r = Math.cos(k * theta) * 3 + 1;
+                    const layer = (Math.random() - 0.5) * 2;
+                    p.set(r * Math.cos(theta)*(1-Math.abs(layer)*0.3), layer, r * Math.sin(theta)*(1-Math.abs(layer)*0.3));
+                    p.multiplyScalar(1.2);
+                } else if (type === '佛像') {
+                    const r = Math.random();
+                    if (r < 0.35) { p = getPointOnSphere(Math.random(), Math.random(), 2.0); p.y -= 1.0; p.x *= 1.2; }
+                    else if (r < 0.6) { p = getPointOnSphere(Math.random(), Math.random(), 1.6); p.y += 0.5; }
+                    else if (r < 0.8) { p = getPointOnSphere(Math.random(), Math.random(), 1.0); p.y += 2.8; }
+                    else { const angle = Math.random()*Math.PI*2; const dist=4.0; p.set(Math.cos(angle)*dist, Math.sin(angle)*dist+1.0, 0); if(Math.random()>0.5) p.z=-0.5; }
+                } else if (type === '烟花') {
+                    p = getPointOnSphere(Math.random(), Math.random(), 0.1);
+                    state.velocities[i3] = (Math.random() - 0.5) * 0.5;
+                    state.velocities[i3+1] = (Math.random() - 0.5) * 0.5;
+                    state.velocities[i3+2] = (Math.random() - 0.5) * 0.5;
+                }
+
+                target[i3] = p.x;
+                target[i3+1] = p.y;
+                target[i3+2] = p.z;
+            }
+        }
+
+        // Initialize first shape
+        generateTargetShape(config.model);
+
+        // --- 5. UI SETUP ---
+        function showToast(msg) {
+            const t = document.getElementById('toast');
+            t.innerText = msg;
+            t.style.display = 'block';
+            setTimeout(() => { t.style.display = 'none'; }, 3000);
+        }
+
+        const gui = new lil.GUI({ title: '控制面板' });
+        
+        gui.add(config, 'model', ['爱心', '花朵', '土星', '佛像', '烟花']).name('模型选择').onChange(val => {
+            generateTargetShape(val);
+            // Reset scale animation
+            state.currentScale = 0.1; 
+            state.targetScale = state.handDetected ? state.targetScale : 1.0; // Keep hand influence if active
+        });
+        
+        gui.addColor(config, 'color').name('粒子颜色').onChange(val => {
+            material.color.set(val);
+        });
+
+        const obj = { fullscreen: () => {
+            try {
+                if (!document.fullscreenElement) {
+                    document.documentElement.requestFullscreen().catch(err => {
+                        console.warn("Fullscreen denied:", err);
+                        showToast("全屏模式受限");
+                    });
+                } else {
+                    if (document.exitFullscreen) document.exitFullscreen();
+                }
+            } catch (e) { showToast("全屏模式受限"); }
+        }};
+        gui.add(obj, 'fullscreen').name('全屏显示');
+
+        // --- 6. MEDIAPIPE HANDS SETUP ---
+        const videoElement = document.getElementById('input-video');
+        const statusDot = document.getElementById('hand-status-dot');
+        const statusText = document.getElementById('hand-status-text');
+
+        if (typeof Hands === 'undefined') document.getElementById('skip-btn').style.display = 'block';
+
+        function onResults(results) {
+            const loadScreen = document.getElementById('loading');
+            if (loadScreen.style.display !== 'none') loadScreen.style.display = 'none';
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                state.handDetected = true;
+                statusDot.classList.add('active');
+                statusText.innerText = "手势控制中：张开=扩散，握拳=聚拢";
+                
+                const landmarks = results.multiHandLandmarks[0];
+                const wrist = landmarks[0];
+
+                // --- 1. MOVEMENT LOGIC (FOLLOW HAND) ---
+                // Use the Palm Center (approx middle of Wrist 0, IndexMCP 5, PinkyMCP 17) or just IndexMCP 9
+                // Let's use landmark 9 (Middle Finger MCP) as a stable center
+                const handCenter = landmarks[9];
+
+                // Map Normalized Coordinates (0-1) to 3D World Coordinates
+                // Video is mirrored via CSS scaleX(-1), so we might need to invert X logic depending on raw data
+                // MediaPipe Raw: x=0 (left of image), x=1 (right of image).
+                // Screen: Left is -X, Right is +X.
+                // Since video is mirrored visually, we want the particles to follow the visual hand.
+                // If I move hand to visual right, raw x increases. 
+                const rangeX = 14; // Visible width at z=12
+                const rangeY = 10; // Visible height at z=12
+                
+                const targetX = (0.5 - handCenter.x) * rangeX; // Invert X for mirror feel
+                const targetY = (0.5 - handCenter.y) * rangeY;
+
+                state.targetHandPos.set(targetX, targetY, 0);
+
+                // --- 2. OPEN/CLOSE LOGIC (DIFFUSION) ---
+                // Calculate average distance of fingertips from the wrist
+                // Tips: 4(Thumb), 8(Index), 12(Middle), 16(Ring), 20(Pinky)
+                const tips = [4, 8, 12, 16, 20];
+                let totalDist = 0;
+                
+                tips.forEach(idx => {
+                    const d = Math.sqrt(
+                        Math.pow(landmarks[idx].x - wrist.x, 2) + 
+                        Math.pow(landmarks[idx].y - wrist.y, 2)
+                    );
+                    totalDist += d;
+                });
+                
+                const avgDist = totalDist / 5;
+
+                // Heuristic values based on MediaPipe typical coordinates
+                // Closed fist: avgDist ~ 0.1 - 0.15
+                // Open palm: avgDist ~ 0.3 - 0.45
+                
+                // Map to Scale Factor
+                // We want: Open -> Scale = 2.0 (Diffused)
+                //          Closed -> Scale = 0.2 (Gathered tightly)
+                
+                let scaleFactor = (avgDist - 0.15) * 6.0; // Map 0.15->0, 0.4->1.5 roughly
+                
+                // Clamp values
+                if (scaleFactor < 0.25) scaleFactor = 0.25; // Minimum size (condensed)
+                if (scaleFactor > 2.5) scaleFactor = 2.5;   // Maximum size (exploded)
+
+                state.targetScale = scaleFactor;
+
+            } else {
+                state.handDetected = false;
+                statusDot.classList.remove('active');
+                statusText.innerText = "未检测到手势 - 自由漂浮";
+                
+                // Reset to center and normal scale slowly
+                state.targetHandPos.set(0, 0, 0);
+                state.targetScale = 1.0;
+            }
+        }
+
+        // Initialize Hands
+        if (typeof Hands !== 'undefined') {
+            const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+            hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+            hands.onResults(onResults);
+            
+            const cameraUtils = new Camera(videoElement, {
+                onFrame: async () => { await hands.send({image: videoElement}); },
+                width: 320, height: 240
+            });
+            
+            document.getElementById('loading-text').innerText = "正在请求摄像头权限...";
+            cameraUtils.start().then(() => {
+                document.getElementById('loading-text').innerText = "正在加载 AI 模型...";
+            }).catch(e => {
+                document.getElementById('loading-text').innerText = "摄像头访问失败";
+                document.getElementById('skip-btn').style.display = 'block';
+            });
+        }
+
+        // --- 7. ANIMATION LOOP ---
+        const clock = new THREE.Clock();
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const delta = clock.getDelta();
+            const positionsAttribute = geometry.attributes.position;
+            const count = config.particleCount;
+
+            // 1. Interpolate Global Scale (Diffusion)
+            state.currentScale += (state.targetScale - state.currentScale) * 0.1;
+            
+            // 2. Interpolate Hand Follow Position
+            state.currentHandPos.lerp(state.targetHandPos, 0.1);
+
+            // Rotate entire cloud slowly
+            particles.rotation.y += config.rotationSpeed;
+            particles.position.copy(state.currentHandPos); // Move container to hand pos
+
+            for (let i = 0; i < count; i++) {
+                const i3 = i * 3;
+                let tx = state.targetPositions[i3];
+                let ty = state.targetPositions[i3+1];
+                let tz = state.targetPositions[i3+2];
+
+                // Apply Morphing
+                // Smoothly move current particle pos to target shape pos
+                state.currentPositions[i3] += (tx - state.currentPositions[i3]) * 0.08;
+                state.currentPositions[i3+1] += (ty - state.currentPositions[i3+1]) * 0.08;
+                state.currentPositions[i3+2] += (tz - state.currentPositions[i3+2]) * 0.08;
+                
+                // Add Breathing/Noise
+                if (!state.handDetected) {
+                     state.currentPositions[i3] += Math.sin(clock.elapsedTime * 3 + i) * 0.002;
+                }
+                
+                // Apply Scale (Diffusion/Gathering) relative to the center of the group
+                // Note: Since we move the `particles` container, we just scale the local coords
+                const x = state.currentPositions[i3] * state.currentScale;
+                const y = state.currentPositions[i3+1] * state.currentScale;
+                const z = state.currentPositions[i3+2] * state.currentScale;
+
+                positionsAttribute.setXYZ(i, x, y, z);
+            }
+
+            positionsAttribute.needsUpdate = true;
+            renderer.render(scene, camera);
+        }
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        animate();
+
+    </script>
+</body>
+</html>
